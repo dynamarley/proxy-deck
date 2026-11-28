@@ -544,9 +544,10 @@ namespace ProxyDeck
                     }
                 }
                 var root = await Api(Paths.Fleet + "/status?format=json", false);
-                if (updateRouting && SettingsStore.Current.PreferWeeklyQuota && await UpdateWeeklyRoutingAsync(root))
+                if (updateRouting && (SettingsStore.Current.PreferWeeklyQuota || SettingsStore.Current.ManualPriority) && await UpdateWeeklyRoutingAsync(root))
                     root = await Api(Paths.Fleet + "/status?format=json", false);
                 var accounts = ParseAccounts(root, names);
+                RememberPriorityAccounts(accounts);
                 lastRosterCount = accounts.Count;
                 View.Warmup = Json.Bool(Json.Map(Json.Get(root, "settings")), "enable_reset_probe");
                 if (SettingsStore.Current.ClaudeAutoWarm)
@@ -633,11 +634,33 @@ namespace ProxyDeck
             return Json.Str(ready[0], "auth_id");
         }
 
-        async Task<bool> UpdateWeeklyRoutingAsync(Dictionary<string, object> root)
+        internal static List<Dictionary<string, object>> OrderedPriorityAccounts(Dictionary<string, object> root, IEnumerable<string> order)
         {
+            var positions = new Dictionary<string, int>(StringComparer.Ordinal);
+            foreach (string id in order ?? Enumerable.Empty<string>())
+                if (!String.IsNullOrWhiteSpace(id) && !positions.ContainsKey(id)) positions.Add(id, positions.Count);
+            return Json.Items(Json.Get(root, "accounts")).Select(Json.Map).Where(account => Json.Str(account, "auth_id").Length > 0)
+                .OrderBy(account => positions.ContainsKey(Json.Str(account, "auth_id")) ? positions[Json.Str(account, "auth_id")] : Int32.MaxValue)
+                .ThenBy(account => Json.Str(account, "auth_id"), StringComparer.Ordinal).ToList();
+        }
+
+        internal static bool ManualAccountUsable(Dictionary<string, object> account)
+        {
+            var shortQuota = Quota.Parse(Json.Get(account, "five_hour"));
+            var longQuota = Quota.Parse(Json.Get(account, "long_window"));
+            return Json.Bool(account, "available") && !Json.Bool(account, "auth_failure") && !Json.Bool(account, "disabled") &&
+                !Json.Bool(Json.Map(Json.Get(account, "five_hour")), "exhausted") &&
+                !Json.Bool(Json.Map(Json.Get(account, "long_window")), "exhausted") &&
+                (!shortQuota.Known || shortQuota.Remaining > 0) && (!longQuota.Known || longQuota.Remaining > 0);
+        }
+
+        async Task<bool> UpdateWeeklyRoutingAsync(Dictionary<string, object> root, AppSettings options = null, bool persist = true)
+        {
+            options = options ?? SettingsStore.Current;
             bool changed = false;
             var now = DateTimeOffset.UtcNow;
-            string selected = SelectWeeklyAccount(root, SettingsStore.Current.WeeklyPreferredAccount, now);
+            var ordered = OrderedPriorityAccounts(root, options.AccountOrder);
+            string selected = options.ManualPriority ? "" : SelectWeeklyAccount(root, options.WeeklyPreferredAccount, now);
             // Promote the replacement before demoting the old account. Fleet still
             // handles immediate exhaustion/failure between our status polls.
             foreach (var account in Json.Items(Json.Get(root, "accounts")).Select(Json.Map)
@@ -645,7 +668,8 @@ namespace ProxyDeck
             {
                 string id = Json.Str(account, "auth_id");
                 if (id.Length == 0) continue;
-                int priority = id == selected ? ActiveWeeklyPriority : WeeklyPriority(account, now), current;
+                int priority = options.ManualPriority ? ManualAccountUsable(account) ? 300000 + ordered.Count - ordered.FindIndex(candidate => Json.Str(candidate, "auth_id") == id) : 0
+                    : id == selected ? ActiveWeeklyPriority : WeeklyPriority(account, now), current;
                 if (Int32.TryParse(Json.Str(account, "scheduler_priority"), out current) && current == priority) continue;
                 await Api(Paths.Fleet + "/annotations/account", new HttpMethod("PATCH"), new { auth_id = id, scheduler_priority = priority });
                 changed = true;
@@ -661,12 +685,131 @@ namespace ProxyDeck
             }
             // Persist only after all writes succeed, so a failed update cannot
             // replace the remembered active account with an unconfirmed choice.
-            if (SettingsStore.Current.WeeklyPreferredAccount != selected)
+            if (!options.ManualPriority && options.WeeklyPreferredAccount != selected)
             {
-                var options = SettingsStore.Current.Copy(); options.WeeklyPreferredAccount = selected;
-                SettingsStore.Save(options);
+                if (persist)
+                {
+                    var updated = options.Copy(); updated.WeeklyPreferredAccount = selected; SettingsStore.Save(updated);
+                }
+                else options.WeeklyPreferredAccount = selected;
             }
             return changed;
+        }
+
+        void RememberPriorityAccounts(IEnumerable<Account> accounts)
+        {
+            // Store identities separately from the user's quota snapshot; never cache tokens or quota data here.
+            try
+            {
+                var text = new JavaScriptSerializer().Serialize(new { proxy = Paths.Proxy, accounts = accounts.Select(account =>
+                    new { id = account.Id, name = account.Name, email = account.Email }).ToArray() });
+                string path = Path.Combine(SettingsStore.DataRoot, "priority-accounts.json");
+                if (File.Exists(path) && File.ReadAllText(path) == text) return;
+                Directory.CreateDirectory(SettingsStore.DataRoot);
+                SettingsStore.AtomicWrite(path, text);
+            }
+            catch { Paths.Log("Could not retain account names for offline priority editing."); }
+        }
+
+        List<Account> ReadRememberedPriorityAccounts()
+        {
+            var accounts = new List<Account>();
+            try
+            {
+                string path = Path.Combine(SettingsStore.DataRoot, "priority-accounts.json");
+                if (File.Exists(path))
+                {
+                    var root = Json.Parse(File.ReadAllText(path));
+                    if (String.Equals(Json.Str(root, "proxy"), Paths.Proxy, StringComparison.OrdinalIgnoreCase))
+                        accounts.AddRange(Json.Items(Json.Get(root, "accounts")).Select(Json.Map)
+                            .Where(item => !String.IsNullOrWhiteSpace(Json.Str(item, "id")))
+                            .Select(item => new Account { Id = Json.Str(item, "id"), Name = Json.Str(item, "name"), Email = Json.Str(item, "email") }));
+                }
+            }
+            catch { Paths.Log("Could not read saved priority account names."); }
+            foreach (string id in SettingsStore.Current.AccountOrder)
+                if (!accounts.Any(account => account.Id == id)) accounts.Add(new Account { Id = id, Name = id, Email = "Saved account" });
+            return accounts;
+        }
+
+        internal async Task<List<Account>> ReadPriorityAccountsAsync()
+        {
+            await refresh.WaitAsync();
+            try
+            {
+                if (!View.ProxyReady)
+                    return ReadRememberedPriorityAccounts();
+                var roster = await Api("/v0/management/auth-files", false);
+                var labels = new Dictionary<string, string>();
+                foreach (var item in Json.Items(Json.Get(roster, "files")).Select(Json.Map))
+                    if (Json.Str(item, "provider") == "codex") labels[Json.Str(item, "name")] = Json.Str(item, "email");
+                var root = await Api(Paths.Fleet + "/status?format=json", false);
+                var accounts = ParseAccounts(root, labels);
+                foreach (var account in accounts)
+                {
+                    var data = Json.Items(Json.Get(root, "accounts")).Select(Json.Map).FirstOrDefault(item => Json.Str(item, "auth_id") == account.Id);
+                    if (data != null && !String.IsNullOrWhiteSpace(Json.Str(data, "alias"))) account.Name = Json.Str(data, "alias");
+                }
+                RememberPriorityAccounts(accounts);
+                return accounts;
+            }
+            finally { refresh.Release(); }
+        }
+
+        internal async Task SetAccountPriorityAsync(bool enabled, IEnumerable<string> order)
+        {
+            if (!await lifecycle.WaitAsync(0)) throw new InvalidOperationException("Wait for the current system change to finish.");
+            View.Busy = true; Signal();
+            await refresh.WaitAsync();
+            Dictionary<string, object> original = null, originalFleet = null;
+            try
+            {
+                Exception failure = null;
+                try
+                {
+                    var options = SettingsStore.Current.Copy();
+                    options.ManualPriority = enabled;
+                    options.AccountOrder = (order ?? Enumerable.Empty<string>()).Where(id => !String.IsNullOrWhiteSpace(id)).Distinct(StringComparer.Ordinal).ToList();
+                    options.Validate();
+                    if (View.ProxyReady)
+                    {
+                        original = await Api(Paths.Fleet + "/status?format=json", false);
+                        originalFleet = await Api(Paths.Fleet + "/settings", false);
+                        if (options.ManualPriority || options.PreferWeeklyQuota)
+                            await UpdateWeeklyRoutingAsync(original, options, false);
+                        else
+                        {
+                            var settings = new Dictionary<string, object>(originalFleet); settings["handle_enabled"] = false;
+                            await Api(Paths.Fleet + "/settings", HttpMethod.Put, settings);
+                            foreach (var account in Json.Items(Json.Get(original, "accounts")).Select(Json.Map))
+                                if (Json.Str(account, "auth_id").Length > 0)
+                                    await Api(Paths.Fleet + "/annotations/account", new HttpMethod("PATCH"), new { auth_id = Json.Str(account, "auth_id"), scheduler_priority = 0 });
+                        }
+                    }
+                    SettingsStore.Save(options);
+                }
+                catch (Exception error) { failure = error; }
+                if (failure != null)
+                {
+                    if (original != null && originalFleet != null)
+                    {
+                        try
+                        {
+                            foreach (var account in Json.Items(Json.Get(original, "accounts")).Select(Json.Map))
+                            {
+                                int priority;
+                                if (Json.Str(account, "auth_id").Length == 0) continue;
+                                Int32.TryParse(Json.Str(account, "scheduler_priority"), out priority);
+                                await Api(Paths.Fleet + "/annotations/account", new HttpMethod("PATCH"), new { auth_id = Json.Str(account, "auth_id"), scheduler_priority = priority });
+                            }
+                            await Api(Paths.Fleet + "/settings", HttpMethod.Put, originalFleet);
+                        }
+                        catch { View.Error = "Priority update failed and could not be fully restored. Check the connection and retry."; }
+                    }
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
+                }
+            }
+            finally { refresh.Release(); View.Busy = false; lifecycle.Release(); Signal(); }
         }
 
         internal async Task AddAccountAsync()

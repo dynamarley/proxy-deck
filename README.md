@@ -146,6 +146,25 @@ under **Setup & components**.
 
 ## Daily use
 
+### Optional manual account priority
+
+Select **Edit order** in the tray panel or **Account priority…** in its menu.
+Move Codex accounts up or down, select **Use my account order**, then **Save**.
+The **Priority** switch in the compact panel turns the saved order on or off
+immediately, including while the system is stopped.
+
+With priority **on**, the first usable account in your list takes precedence;
+unavailable or exhausted accounts are skipped. A higher account can regain
+priority when its quota recovers. New accounts follow the saved list. With
+priority **off**, the existing weekly-quota policy resumes, including its
+ten-percentage-point stability rule. If weekly routing is disabled in Setup,
+turning priority off restores ordinary Fleet scheduling. Your order is retained
+for the next time you enable it.
+
+The order does not redeem reset credits or change Claude's explicit-only use.
+Editing the order reads local account information without refreshing upstream
+quota or replacing the displayed limit snapshot.
+
 ### Optional Claude Auto Warm
 
 For an existing Claude OAuth account, assign the credential prefix
