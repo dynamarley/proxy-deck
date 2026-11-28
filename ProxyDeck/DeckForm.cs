@@ -72,6 +72,7 @@ namespace ProxyDeck
         internal bool Preview;
         internal event Action ContextRequested;
         internal event Action TailscaleSetupRequested;
+        internal event Action PriorityRequested;
         internal DeckForm(Controller model)
         {
             controller = model; Text = "Proxy Deck"; FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false;
@@ -253,8 +254,11 @@ namespace ProxyDeck
             Art.Label(g, "Tailscale", 205, 101, 65, 11.5f, Art.Text, false, false);
             DrawSwitch(g, "tailscale", SettingsStore.Current.UseTailscale, 299, 103);
             hits["tailscale"] = new RectangleF(183, 95, 152, 28);
-            Art.Label(g, "ACCOUNTS", 19, 136, 140, 9, Art.Muted, true, false);
-            Art.Label(g, view.Accounts.Count + (view.Accounts.Count == 1 ? " account" : " accounts"), 222, 135, 120, 10, Art.Muted, false, true);
+            Art.Label(g, "ACCOUNTS · " + view.Accounts.Count, 19, 136, 107, 9, Art.Muted, true, false);
+            Art.Label(g, "Priority", 133, 135, 49, 10, Art.Muted, false, false);
+            DrawSwitch(g, "priority", SettingsStore.Current.ManualPriority, 216, 135);
+            Art.Label(g, "Edit order", 267, 135, 75, 10, hover == "priority-order" ? Art.Text : Art.Mint, true, true);
+            Hit("priority-order", 265, 130, 78, 24);
 
             float viewport = AccountViewport;
             scroll = Math.Max(0, Math.Min(scroll, ScrollLimit));
@@ -328,6 +332,8 @@ namespace ProxyDeck
                 string hint = next == "scroll" ? "Scroll or drag to view more accounts." :
                     next == "refresh" ? "Refresh account limits. Displayed percentages only update when you click." :
                     next == "warmup" ? "Click to turn Auto Warm on or off. Changes are saved immediately." :
+                    next == "priority" ? "On: use your account order. Off: use your existing weekly quota routing." :
+                    next == "priority-order" ? "Set the order of your Codex accounts. Unavailable accounts are skipped." :
                     next == "tailscale" ? SettingsStore.Current.ExclusiveTailscale ? "Click to start or stop Tailscale. The local proxy stays running." :
                     "Click to enable or disable this app's phone access. Other Tailscale connections stay running." : controller.View.Error;
                 tips.SetToolTip(this, hint); Invalidate();
@@ -376,6 +382,17 @@ namespace ProxyDeck
                 else if (id == "proxy-dashboard") OpenProxyDashboard();
                 else if (id == "key") CopyKey();
                 else if (id == "menu" && ContextRequested != null) ContextRequested();
+                else if (id == "priority-order" && !controller.View.Busy && PriorityRequested != null) PriorityRequested();
+                else if (id == "priority" && !controller.View.Busy)
+                {
+                    if (!SettingsStore.Current.ManualPriority && SettingsStore.Current.AccountOrder.Count == 0)
+                    {
+                        if (PriorityRequested != null) PriorityRequested();
+                        return;
+                    }
+                    await controller.SetAccountPriorityAsync(!SettingsStore.Current.ManualPriority, SettingsStore.Current.AccountOrder);
+                    Toast(SettingsStore.Current.ManualPriority ? "Manual account priority is on." : "Manual priority is off. Previous routing restored.");
+                }
                 else if (id == "power" && !controller.View.Busy) { if (controller.View.Desired) await controller.StopAsync(); else await controller.StartAsync(); }
                 else if (id == "warmup" && !controller.View.Busy)
                 {

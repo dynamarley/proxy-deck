@@ -19,6 +19,7 @@ namespace ProxyDeck
             internal readonly Dictionary<string, object> Root = Json.Parse("{\"accounts\":[],\"settings\":{\"handle_enabled\":false,\"enable_usage_feedback\":false,\"enable_reset_probe\":true,\"retry_enabled\":false,\"custom_field\":\"preserve\"}}");
             internal int Patches, Puts, Refreshes;
             internal bool FailPatch;
+            internal int FailPatchAt;
             protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellation)
             {
                 string path = request.RequestUri.AbsolutePath;
@@ -27,7 +28,8 @@ namespace ProxyDeck
                 else if (path.EndsWith("/refresh")) { Refreshes++; result = new { ok = true }; }
                 else if (request.Method.Method == "PATCH")
                 {
-                    if (FailPatch) return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+                    if (FailPatch || FailPatchAt == Patches + 1)
+                    { FailPatchAt = 0; return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable); }
                     var patch = Json.Parse(await request.Content.ReadAsStringAsync());
                     if (patch.Count != 2 || !patch.ContainsKey("auth_id") || !patch.ContainsKey("scheduler_priority")) throw new InvalidOperationException("Routing must only patch plugin priority.");
                     var account = Json.Items(Root["accounts"]).Select(Json.Map).Single(a => Json.Str(a, "auth_id") == Json.Str(patch, "auth_id"));
@@ -137,6 +139,90 @@ namespace ProxyDeck
                 await model.RefreshAsync(false, false);
                 Check(SettingsStore.Load().WeeklyPreferredAccount == "", "removed accounts release the saved preference", passed);
             }
+        }
+
+        static async Task VerifyManualPriority(List<string> passed)
+        {
+            var weekly = WeeklyAccount("weekly", 95);
+            var first = WeeklyAccount("first", 20);
+            var last = WeeklyAccount("last", 40);
+            var newcomer = WeeklyAccount("new", 90);
+            var fake = new TestFleet(); fake.Root["accounts"] = new object[] { weekly, last, first, newcomer };
+            SettingsStore.Current.PreferWeeklyQuota = true;
+            SettingsStore.Current.ManualPriority = true;
+            SettingsStore.Current.AccountOrder = new List<string> { "removed", "first", "last", "weekly" };
+            using (var model = new Controller(handler: fake))
+            {
+                await model.RefreshAsync(false, false, true, false);
+                Check(model.View.Error.Length == 0, "manual routing request succeeds: " + model.View.Error, passed);
+                Check(Convert.ToInt32(first["scheduler_priority"]) > Convert.ToInt32(last["scheduler_priority"]) &&
+                    Convert.ToInt32(last["scheduler_priority"]) > Convert.ToInt32(weekly["scheduler_priority"]) &&
+                    Convert.ToInt32(weekly["scheduler_priority"]) > Convert.ToInt32(newcomer["scheduler_priority"]),
+                    "manual order overrides weekly percentages and ranks new accounts after listed accounts", passed);
+                Check(model.View.Accounts.Count == 0 && !model.View.ReadAt.HasValue,
+                    "manual routing maintenance does not publish quota snapshots", passed);
+                first["available"] = false;
+                await model.RefreshAsync(false, false, true, false);
+                Check(Convert.ToInt32(last["scheduler_priority"]) > Convert.ToInt32(weekly["scheduler_priority"]),
+                    "manual fallback priorities retain the saved order between maintenance polls", passed);
+                first["available"] = true;
+                await model.RefreshAsync(false, false, true, false);
+                Check(Convert.ToInt32(first["scheduler_priority"]) > Convert.ToInt32(last["scheduler_priority"]),
+                    "a recovered first account regains its manual priority", passed);
+                first["five_hour"] = new { remaining_percent = 0, exhausted = true };
+                await model.RefreshAsync(false, false, true, false);
+                Check(Convert.ToInt32(first["scheduler_priority"]) < Convert.ToInt32(last["scheduler_priority"]),
+                    "manual priority cannot pin an exhausted account even when availability lags", passed);
+                first["five_hour"] = new { remaining_percent = 100 };
+                first["auth_failure"] = true;
+                await model.RefreshAsync(false, false, true, false);
+                Check(Convert.ToInt32(first["scheduler_priority"]) < Convert.ToInt32(last["scheduler_priority"]),
+                    "manual priority skips authentication failures", passed);
+                first["auth_failure"] = false;
+                SettingsStore.Current.ManualPriority = false;
+                await model.RefreshAsync(false, false, true, false);
+                Check(Convert.ToInt32(weekly["scheduler_priority"]) > Convert.ToInt32(first["scheduler_priority"]) &&
+                    Convert.ToInt32(weekly["scheduler_priority"]) > Convert.ToInt32(last["scheduler_priority"]),
+                    "disabling manual priority immediately restores weekly quota routing", passed);
+                var snapshot = model.View.Accounts; var readAt = model.View.ReadAt;
+                await model.SetAccountPriorityAsync(true, new[] { "last", "first", "weekly" });
+                Check(SettingsStore.Load().ManualPriority && SettingsStore.Load().AccountOrder.SequenceEqual(new[] { "last", "first", "weekly" }) &&
+                    Convert.ToInt32(last["scheduler_priority"]) > Convert.ToInt32(first["scheduler_priority"]),
+                    "saving manual priority immediately applies and persists the order", passed);
+                var editorAccounts = await model.ReadPriorityAccountsAsync();
+                Check(editorAccounts.Count == 4 && Object.ReferenceEquals(snapshot, model.View.Accounts) && model.View.ReadAt == readAt && fake.Refreshes == 0,
+                    "editing order reads local Codex names without refreshing quotas or publishing snapshots", passed);
+                fake.FailPatchAt = fake.Patches + 2;
+                bool rejected = false;
+                try { await model.SetAccountPriorityAsync(true, new[] { "weekly", "first", "last" }); }
+                catch (Exception) { rejected = true; }
+                Check(rejected && SettingsStore.Load().AccountOrder[0] == "last" &&
+                    Convert.ToInt32(last["scheduler_priority"]) > Convert.ToInt32(first["scheduler_priority"]) &&
+                    Convert.ToInt32(first["scheduler_priority"]) > Convert.ToInt32(weekly["scheduler_priority"]),
+                    "a partially failed priority save restores previous ranks and preserves saved order", passed);
+                await model.SetAccountPriorityAsync(false, SettingsStore.Current.AccountOrder);
+                Check(!SettingsStore.Load().ManualPriority && SettingsStore.Load().AccountOrder[0] == "last" &&
+                    Convert.ToInt32(weekly["scheduler_priority"]) > Convert.ToInt32(last["scheduler_priority"]),
+                    "switching manual priority off preserves the saved order and restores weekly routing immediately", passed);
+                SettingsStore.Current.PreferWeeklyQuota = false;
+                await model.SetAccountPriorityAsync(true, new[] { "first", "last" });
+                await model.SetAccountPriorityAsync(false, SettingsStore.Current.AccountOrder);
+                Check(!Json.Bool(Json.Map(fake.Root["settings"]), "handle_enabled") &&
+                    Json.Items(fake.Root["accounts"]).Select(Json.Map).All(account => Json.Str(account, "scheduler_priority") == "0"),
+                    "disabling both routing policies clears manual priorities and restores ordinary Fleet behavior", passed);
+            }
+            SettingsStore.Current.ManualPriority = false;
+            SettingsStore.Current.AccountOrder.Clear();
+            SettingsStore.Save(SettingsStore.Current);
+            SettingsStore.Current = SettingsStore.Load();
+            using (var stopped = new Controller())
+            {
+                var roster = await stopped.ReadPriorityAccountsAsync();
+                Check(roster.Count == 4 && roster.Any(account => account.Id == "new") && !stopped.View.ProxyReady &&
+                    stopped.View.Accounts.Count == 0 && !stopped.View.ReadAt.HasValue,
+                    "stopped editor retains discovered accounts across restart before an order is saved without loading quotas", passed);
+            }
+            SettingsStore.Current.PreferWeeklyQuota = false;
         }
 
         static async Task VerifyManualQuotaDisplay(List<string> passed)
@@ -296,6 +382,8 @@ namespace ProxyDeck
                 options.ProtectedManagementKey = protectedKey;
                 SettingsStore.Current = options.Copy();
                 await VerifyWeeklyRouting(passed);
+                await VerifyManualPriority(passed);
+                PriorityVerification.Run(passed);
                 await VerifyStableWeeklyRouting(passed);
                 await VerifyManualQuotaDisplay(passed);
                 SettingsStore.Save(options); Check(!SettingsStore.Load().UseTailscale && !SettingsStore.Load().AutoWarm, "fresh installation defaults to local mode and no warmup", passed);

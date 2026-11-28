@@ -42,6 +42,7 @@ namespace ProxyDeck
             menu = new ContextMenuStrip { Renderer = new ToolStripProfessionalRenderer(new DarkColors()), ShowImageMargin = false, BackColor = Art.Card, ForeColor = Art.Text, Font = new Font("Segoe UI", 9.5f), Padding = new Padding(5) };
             Add("Open Proxy Deck", () => form.ShowPanel());
             AddAsync("Setup & components…", Configure);
+            AddAsync("Account priority…", ConfigurePriority);
             menu.Items.Add(new ToolStripSeparator());
             AddAsync("Start system", () => controller.StartAsync());
             AddAsync("Stop system", () => controller.StopAsync());
@@ -60,6 +61,7 @@ namespace ProxyDeck
             tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) { if (form.Visible) form.Hide(); else form.ShowPanel(); } };
             form.ContextRequested += () => menu.Show(Cursor.Position);
             form.TailscaleSetupRequested += async () => await Configure(true);
+            form.PriorityRequested += async () => await ConfigurePriority();
             controller.Changed += Update;
             form.Shown += async (s, e) => { await controller.StartAsync(); lastPoll = DateTimeOffset.Now; };
             timer = new System.Windows.Forms.Timer { Interval = 1000 };
@@ -105,6 +107,18 @@ namespace ProxyDeck
                 else await controller.RefreshAsync(false, true, true, false);
             }
             finally { polling = false; }
+        }
+        async Task ConfigurePriority()
+        {
+            if (configuring || controller.View.Busy || polling) return;
+            configuring = true; form.Hide();
+            try
+            {
+                var accounts = await controller.ReadPriorityAccountsAsync();
+                using (var dialog = new PriorityForm(controller, accounts)) dialog.ShowDialog();
+            }
+            catch (Exception error) { MessageBox.Show(Controller.Friendly(error), "Account priority"); }
+            finally { configuring = false; form.ShowPanel(); }
         }
         Task Configure() { return Configure(false); }
         Task Configure(bool enableTailscale)
@@ -191,6 +205,16 @@ namespace ProxyDeck
             string output = Path.GetFullPath(args[1]);
             if (args[0] == "--integration-test") return await Verification.Run(output, true);
             if (args[0] == "--verify") return await Verification.Run(output, false);
+            if (args[0] == "--priority-preview")
+            {
+                using (var model = new Controller())
+                {
+                    model.View.ProxyReady = true;
+                    var accounts = await model.ReadPriorityAccountsAsync();
+                    using (var form = new PriorityForm(model, accounts)) form.ExportImage(output);
+                }
+                return 0;
+            }
             if (args[0] == "--setup-preview")
             {
                 using (var model = new Controller()) using (var setup = new SetupForm(model))

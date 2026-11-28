@@ -21,6 +21,8 @@ namespace ProxyDeck
         public bool AutoWarm;
         public bool ClaudeAutoWarm;
         public bool PreferWeeklyQuota;
+        public bool ManualPriority;
+        public List<string> AccountOrder = new List<string>();
         public string WeeklyPreferredAccount = "";
         public int ResetDelaySeconds = 60;
         public bool ApplyFleetSettings;
@@ -33,6 +35,9 @@ namespace ProxyDeck
         internal void Validate()
         {
             if (Schema != 2) throw new InvalidOperationException("This settings file requires a newer version of Proxy Deck.");
+            if (AccountOrder == null) AccountOrder = new List<string>();
+            if (AccountOrder.Count > 4096 || AccountOrder.Exists(id => String.IsNullOrWhiteSpace(id) || id.Length > 512))
+                throw new InvalidOperationException("The account order contains an invalid credential ID.");
             if (Port < 1024 || Port > 65535) throw new InvalidOperationException("The port must be between 1024 and 65535.");
             if (PhoneDashboardPort != 0 && (PhoneDashboardPort < 1024 || PhoneDashboardPort > 65535 || PhoneDashboardPort == Port)) throw new InvalidOperationException("The phone dashboard requires a separate local port.");
             if (ResetDelaySeconds < 60 || ResetDelaySeconds > 900) throw new InvalidOperationException("The warmup delay must be between 1 and 15 minutes.");
